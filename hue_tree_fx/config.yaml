@@ -1,0 +1,21 @@
+name: Hue Tree FX
+version: "0.1.0"
+slug: hue_tree_fx
+description: Christmas tree and TV backlight effects for Hue Festavia and gradient lights, streamed over the Hue Entertainment API and controlled from Home Assistant.
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: services
+boot: auto
+host_network: true
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:pine-tree
+panel_title: Tree FX
+services:
+  - mqtt:want
+options:
+  log_level: info
+schema:
+  log_level: list(debug|info|warning)

@@ -1,0 +1,87 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tree FX</title>
+<style>
+ body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#14181c;color:#e8eaed;max-width:640px}
+ h1{font-size:20px} h2{font-size:15px;margin:22px 0 8px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.05em}
+ section{background:#1d2328;border-radius:10px;padding:14px;margin-bottom:12px}
+ button,select,input{font:inherit;padding:8px 10px;border-radius:6px;border:1px solid #3c4650;background:#262e35;color:inherit}
+ button{cursor:pointer} button.primary{background:#2e7d32;border-color:#2e7d32}
+ label{display:block;margin:8px 0 4px;font-size:13px;color:#9aa0a6} .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+ input[type=range]{width:100%} .msg{margin-top:8px;font-size:13px;min-height:1em} .light{display:flex;justify-content:space-between;align-items:center;margin:6px 0}
+</style></head><body>
+<h1>🎄 Tree FX <small id="status" style="font-weight:normal;color:#9aa0a6"></small></h1>
+
+<section id="ctl"><h2>Control</h2>
+ <div class="row"><button id="power" class="primary"></button>
+  <select id="effect"></select></div>
+ <label>Brightness <span id="bv"></span></label><input type="range" id="brightness" min="1" max="255">
+ <label>Speed <span id="sv"></span></label><input type="range" id="speed" min="1" max="100">
+ <label>TV backlight</label><select id="tv_mode"></select>
+</section>
+
+<section><h2>Bridge</h2>
+ <div class="row"><input id="ip" placeholder="Bridge IP" size="16"><button id="disc">Find</button>
+ <button id="pair">Pair</button></div>
+ <div class="msg" id="pairmsg">Press the round link button on the bridge, then click Pair (30 s window).</div>
+</section>
+
+<section><h2>Entertainment area</h2>
+ <div class="row"><select id="area"></select><button id="loadareas">Load areas</button></div>
+ <div id="lights"></div>
+ <label><input type="checkbox" id="rev"> Reverse tree order (top to bottom)</label>
+ <div class="row" style="margin-top:10px"><button id="save" class="primary">Save area</button></div>
+ <div class="msg" id="areamsg"></div>
+</section>
+<script>
+const $=id=>document.getElementById(id);
+const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(r=>r.json());
+let S=null, areas=[];
+async function load(){
+ const d=await (await fetch('api/state')).json(); S=d.state;
+ $('status').textContent='· '+d.status;
+ $('power').textContent=S.on?'Turn off':'Turn on';
+ if(!$('effect').options.length){
+  for(const [k,v] of Object.entries(d.effects)) $('effect').add(new Option(v,k));
+  for(const [k,v] of Object.entries(d.tv_modes)) $('tv_mode').add(new Option(v,k));
+  $('ip').value=S.bridge_ip; $('rev').checked=S.reverse_tree;
+ }
+ $('effect').value=S.effect; $('tv_mode').value=S.tv_mode;
+ $('brightness').value=S.brightness; $('speed').value=S.speed;
+ $('bv').textContent=S.brightness; $('sv').textContent=S.speed;
+ if(S.paired && !$('pairmsg').dataset.set) $('pairmsg').textContent='Paired with '+S.bridge_ip+'. Re-pair any time to replace the key.';
+ if(!$('lights').dataset.built && d.lights.length) buildLights(d.lights);
+}
+function buildLights(names){
+ $('lights').dataset.built=1; $('lights').innerHTML='';
+ for(const n of names){
+  const row=document.createElement('div'); row.className='light'; row.innerHTML='<span></span>';
+  row.firstChild.textContent=n;
+  const sel=document.createElement('select'); sel.dataset.name=n;
+  for(const r of ['tree','tv','off']) sel.add(new Option(r==='tv'?'TV backlight':r==='tree'?'Tree':'Ignore',r));
+  sel.value=S.assign[n]||'tree'; row.appendChild(sel); $('lights').appendChild(row);
+ }
+}
+const ctl=p=>post('api/control',p).then(load);
+$('power').onclick=()=>ctl({on:!S.on});
+$('effect').onchange=e=>ctl({effect:e.target.value, on:true});
+$('tv_mode').onchange=e=>ctl({tv_mode:e.target.value});
+$('brightness').onchange=e=>ctl({brightness:+e.target.value});
+$('speed').onchange=e=>ctl({speed:+e.target.value});
+$('disc').onclick=async()=>{ $('pairmsg').textContent='Searching…'; $('pairmsg').dataset.set=1;
+ const r=await post('api/discover'); if(r.error){$('pairmsg').textContent=r.error;return}
+ if(r.length){$('ip').value=r[0].host;$('pairmsg').textContent='Found '+r.map(b=>b.host).join(', ')}else $('pairmsg').textContent='No bridge found; enter the IP manually.'};
+$('pair').onclick=async()=>{ $('pairmsg').dataset.set=1; $('pairmsg').textContent='Waiting for the link button…';
+ const r=await post('api/pair',{ip:$('ip').value}); $('pairmsg').textContent=r.ok?'Paired! Now load your areas.':r.error; load()};
+$('loadareas').onclick=async()=>{ const r=await (await fetch('api/areas')).json();
+ if(r.error){$('areamsg').textContent=r.error;return}
+ areas=r; $('area').innerHTML=''; for(const a of r) $('area').add(new Option(a.name+' ('+a.channels.length+' ch)',a.id));
+ if(S.area_id) $('area').value=S.area_id; pick()};
+function pick(){ const a=areas.find(x=>x.id===$('area').value); if(!a)return;
+ $('lights').dataset.built=''; buildLights([...new Set(a.channels.map(c=>c.name))]);}
+$('area').onchange=pick;
+$('save').onclick=async()=>{ const assign={}; document.querySelectorAll('#lights select').forEach(s=>assign[s.dataset.name]=s.value);
+ await post('api/config',{area_id:$('area').value||S.area_id,assign,reverse_tree:$('rev').checked});
+ $('areamsg').textContent='Saved.'; load()};
+load(); setInterval(load,5000);
+</script></body></html>
