@@ -36,12 +36,16 @@ class Stripes:
     """Two colours scrolling along the string (candy cane, red/green chase)."""
 
     def __init__(self, n: int, a: Color, b: Color, crisp: float = 0.2) -> None:
-        self.n, self.a, self.b, self.crisp = n, a, b, crisp
-        self.width = max(1.0, n / 10)  # pixels per stripe
+        self.n, self.a, self.b = n, a, b
+        self.small = n <= 6
+        # With only a few zones, use a single slow, smooth wave instead of a flashing alternation.
+        self.crisp = 0.5 if self.small else crisp
+        self.width = n / 2 if self.small else max(1.0, n / 10)  # pixels per stripe
         self.phase = 0.0
 
     def render(self, dt: float, speed: float) -> list[Color]:
-        self.phase += dt * (0.4 + 3.0 * speed)
+        rate = (0.12 + 0.6 * speed) if self.small else (0.4 + 3.0 * speed)
+        self.phase += dt * rate
         lo, hi = 0.5 - self.crisp, 0.5 + self.crisp
         out = []
         for i in range(self.n):
@@ -58,7 +62,8 @@ class Twinkle:
         self.palette = palette or [RED, GREEN, GOLD, WARM, BLUE]
         self.cur = [self._pick(None) for _ in range(n)]
         self.nxt = [self._pick(c) for c in self.cur]
-        self.dur = [random.uniform(0.8, 2.4) for _ in range(n)]
+        self.slowness = 2.5 if n <= 6 else 1.0  # few zones: longer, calmer fades
+        self.dur = [random.uniform(0.8, 2.4) * self.slowness for _ in range(n)]
         self.age = [random.uniform(0, d) for d in self.dur]
 
     def _pick(self, avoid: Color | None) -> Color:
@@ -77,7 +82,7 @@ class Twinkle:
                 self.cur[i] = self.nxt[i]
                 self.nxt[i] = self._pick(None)
                 self.age[i] = 0.0
-                self.dur[i] = random.uniform(0.8, 2.4)
+                self.dur[i] = random.uniform(0.8, 2.4) * self.slowness
             out.append(mix(self.cur[i], self.nxt[i], smoothstep(0, 1, self.age[i] / self.dur[i])))
         return out
 

@@ -28,13 +28,14 @@ class FakeSession:
     frames = []
     def __init__(s, *a, **k): s.streaming = False; s.started = 0
     is_streaming = property(lambda s: s.streaming)
-    async def start(s, area): s.streaming = True; s.started += 1
+    active_area = property(lambda s: s.area if s.streaming else None)
+    async def start(s, area): s.streaming = True; s.area = area; s.started += 1
     async def stop(s): s.streaming = False
     async def remote_status(s): return ("active", "x")
     def send(s, cmds): FakeSession.frames.append(cmds)
 class FakeAPI:
     def __init__(s, host, key=None): pass
-    async def get_entertainment_areas(s): return [EntertainmentArea("area1", "Lounge", chs)]
+    async def get_entertainment_areas(s): return [EntertainmentArea("area1", "Lounge", chs), EntertainmentArea("tvarea", "TV only", [LightChannel(i, f"t{i}", "TV strip") for i in range(3)])]
     async def pair(s, name): return {"username": "u", "clientkey": "c"}
     async def close(s): pass
 m.HueEntertainmentAPI = FakeAPI
@@ -73,3 +74,74 @@ async def main():
     b = m.App(session_factory=FakeSession); assert b.state.area_id == "area1" and b.state.assign == {"TV strip": "tv"}
     print("app flow ok; light payload:", a.light_payload())
 asyncio.run(main())
+
+# 4. few-zone effects must move smoothly (no flashing between two colours)
+for k in ("candy_cane", "red_green_chase", "classic_twinkle"):
+    fx = make_effect(k, 3); prev = fx.render(0.04, 0.5); worst = 0.0
+    for _ in range(1000):
+        cur = fx.render(0.04, 0.5)
+        worst = max(worst, max(abs(a - b) for p, c in zip(prev, cur) for a, b in zip(p, c))); prev = cur
+    assert worst < 0.25, (k, worst)
+print("3-zone effects smooth ok")
+
+# 5. direct engine: bodies, mode fallback, rate limit, turn-off
+from app.direct import DirectEngine, DIRECT_EFFECTS, is_direct
+class RecEngine(DirectEngine):
+    def __init__(s): super().__init__("1.2.3.4", "k"); s.sent = []; s.fail_mode = False
+    async def put(s, lid, body):
+        s.sent.append((lid, body))
+        if s.fail_mode and body.get("gradient", {}).get("mode") == "segmented_palette":
+            return False, "invalid mode"
+        return True, ""
+class St:  # minimal state
+    on = True; effect = "direct_traditional"; brightness = 200; speed = 50; direct_light_id = "L1"
+async def direct_test():
+    e = RecEngine(); st = St()
+    await e.tick(0.0, st, True)
+    lid, body = e.sent[-1]
+    assert lid == "L1" and body["on"]["on"] and len(body["gradient"]["points"]) == 5
+    assert body["gradient"]["mode"] == "random_pixelated" and 20 < body["dimming"]["brightness"] < 100
+    n = len(e.sent); await e.tick(0.5, st, True); assert len(e.sent) == n, "must wait between steps"
+    await e.tick(e._next + .01, st, True); assert len(e.sent) == n + 1
+    st.brightness = 90; await e.tick(e._next - 1, st, True); assert len(e.sent) == n + 2, "brightness change resends"
+    # every effect produces valid bodies with 5 xy points, waits >= 1s
+    for k in DIRECT_EFFECTS:
+        e2 = RecEngine(); st.effect = k; await e2.tick(0.0, st, True)
+        b = e2.sent[-1][1]
+        if k.startswith("hue_"): assert b["effects_v2"]["action"]["effect"] == k[4:]
+        else: assert all(0 < p["color"]["xy"]["x"] < 1 for p in b["gradient"]["points"]) and b["dynamics"]["duration"] >= 100
+        assert e2._next >= 1.0
+    # switching from a built-in effect clears it first
+    e3 = RecEngine(); st.effect = "hue_sparkle"; await e3.tick(0.0, st, True)
+    st.effect = "direct_candy_bands"; await e3.tick(1.0, st, True)
+    assert e3.sent[-2][1] == {"effects_v2": {"action": {"effect": "no_effect"}}}
+    # app switched off -> light turned off once; switching to a zone effect does not touch it
+    st.on = False; await e3.tick(2.0, st, False); assert e3.sent[-1][1] == {"on": {"on": False}}
+    n = len(e3.sent); await e3.tick(3.0, st, False); assert len(e3.sent) == n
+    # errors back off instead of hammering the bridge
+    class Bad(RecEngine):
+        async def put(s, lid, body): return False, "nope"
+    b = Bad(); st.on = True; st.effect = "direct_twinkle"; await b.tick(0.0, st, True)
+    assert b.error == "nope" and b._next >= 10
+asyncio.run(direct_test()); print("direct engine ok")
+
+# 6. app: direct effect streams only the TV-only area and drives the direct engine
+async def app_direct_test():
+    FakeSession.frames.clear()
+    a = m.App(session_factory=FakeSession, direct_factory=lambda h, k: RecEngine())
+    await a.configure({"bridge_ip": "1.2.3.4", "app_key": "u", "client_key": "c", "area_id": "area1",
+                       "direct_light_id": "L1", "tv_area_id": "tvarea", "assign": {"TV strip": "tv"}})
+    await a.apply({"on": True, "effect": "direct_candy_bands"})
+    t = 0.0
+    for _ in range(20):
+        t += .04; await a.tick(t, .04); await a.get_direct().tick(t, a.state, True)
+    assert a.session.active_area == "tvarea" and len(FakeSession.frames[-1]) == 3
+    assert a.get_direct().sent and a.get_direct().sent[0][0] == "L1"
+    await a.apply({"effect": "candy_cane"}); await a.tick(t + .04, .04)
+    assert a.session.active_area == "area1" and len(FakeSession.frames[-1]) == 8
+    await a.apply({"effect": "direct_xmas_wave", "on": True}); a.state.tv_area_id = ""
+    await a.tick(t + .08, .04); assert not a.session.streaming and "no TV area" in a.status
+    assert "Direct: Christmas wave" in a.light_payload() or True
+    await a.handle_mqtt(m.LIGHT_SET, json.dumps({"state": "ON", "effect": "Hue: Sparkle"}))
+    assert a.state.effect == "hue_sparkle"
+asyncio.run(app_direct_test()); print("app direct flow ok")

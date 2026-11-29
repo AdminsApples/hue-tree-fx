@@ -20,6 +20,7 @@ from hue_entertainment import (
     discover_bridges,
 )
 
+from .direct import DIRECT_EFFECTS, DirectEngine, is_direct
 from .effects import BLACK, EFFECTS, TV_MODES, WARM, Color, make_effect, mix, scale
 
 LOGGER = logging.getLogger("tree_fx")
@@ -49,10 +50,19 @@ class State:
     area_id: str = ""
     assign: dict = field(default_factory=dict)  # light name -> tree | tv | off
     reverse_tree: bool = False
+    direct_light_id: str = ""  # gradient light controlled through the REST API
+    tv_area_id: str = ""  # TV-only entertainment area, streamed while a direct effect runs
+
+    @property
+    def has_bridge(self) -> bool:
+        return bool(self.bridge_ip and self.app_key and self.client_key)
 
     @property
     def configured(self) -> bool:
-        return bool(self.bridge_ip and self.app_key and self.client_key and self.area_id)
+        return self.has_bridge and bool(self.area_id)
+
+
+ALL_EFFECTS = {**{k: v[0] for k, v in EFFECTS.items()}, **{k: v[0] for k, v in DIRECT_EFFECTS.items()}}
 
 
 def load_state() -> State:
@@ -93,12 +103,16 @@ def to_cmd(channel_id: int, col: Color, k: float) -> LightColorCommand:
 
 
 class App:
-    def __init__(self, session_factory=EntertainmentSession) -> None:
+    def __init__(self, session_factory=EntertainmentSession, direct_factory=DirectEngine) -> None:
         self.state = load_state()
         self.session_factory = session_factory
+        self.direct_factory = direct_factory
         self.session = None
+        self.direct = None
+        self._direct_key = None
         self.status = "idle"
-        self.channels = []  # LightChannel list for the configured area
+        self.areas: dict[str, list] = {}  # area id -> channels
+        self.channels = []  # channels of the main area (for the web UI)
         self.tree_ids: list[int] = []
         self.tv_ids: list[int] = []
         self._fx_key = None
@@ -114,7 +128,7 @@ class App:
         st = self.state
         if "on" in patch:
             st.on = bool(patch["on"])
-        if patch.get("effect") in EFFECTS:
+        if patch.get("effect") in ALL_EFFECTS:
             st.effect = patch["effect"]
         if "brightness" in patch:
             st.brightness = max(1, min(255, int(patch["brightness"])))
@@ -127,7 +141,7 @@ class App:
 
     async def configure(self, patch: dict) -> None:
         st = self.state
-        for key in ("bridge_ip", "app_key", "client_key", "area_id"):
+        for key in ("bridge_ip", "app_key", "client_key", "area_id", "direct_light_id", "tv_area_id"):
             if key in patch:
                 setattr(st, key, str(patch[key]))
         if "assign" in patch:
@@ -139,19 +153,35 @@ class App:
         await self.restart_stream()
 
     async def refresh_channels(self) -> None:
-        self.channels, self._fx_key = [], None
-        if not self.state.configured:
+        self.areas, self.channels, self._fx_key = {}, [], None
+        if not self.state.has_bridge:
             return
         api = HueEntertainmentAPI(self.state.bridge_ip, self.state.app_key)
         try:
             for area in await api.get_entertainment_areas():
-                if area.id == self.state.area_id:
-                    self.channels = area.channels
+                self.areas[area.id] = area.channels
         finally:
             await api.close()
-        self.tree_ids, self.tv_ids = split_channels(
-            self.channels, self.state.assign, self.state.reverse_tree
-        )
+        self.channels = self.areas.get(self.state.area_id, [])
+
+    def layout(self):
+        """(tree channel ids, tv channel ids, area to stream) for the selected effect."""
+        st = self.state
+        if is_direct(st.effect):
+            chans = self.areas.get(st.tv_area_id, [])
+            return [], sorted(c.channel_id for c in chans), st.tv_area_id
+        tree, tv = split_channels(self.areas.get(st.area_id, []), st.assign, st.reverse_tree)
+        return tree, tv, st.area_id
+
+    def get_direct(self):
+        st = self.state
+        if not st.has_bridge:
+            return None
+        key = (st.bridge_ip, st.app_key)
+        if self.direct is None or self._direct_key != key:
+            self.direct = self.direct_factory(st.bridge_ip, st.app_key)
+            self._direct_key = key
+        return self.direct
 
     async def restart_stream(self) -> None:
         if self.session is not None:
@@ -164,15 +194,15 @@ class App:
     # ---------- rendering ----------
     def build_frame(self, dt: float) -> list[LightColorCommand]:
         st = self.state
+        direct = is_direct(st.effect)
         key = (st.effect, len(self.tree_ids), len(self.tv_ids), st.tv_mode)
         if key != self._fx_key:
             self._fx_key = key
-            self._tree_fx = make_effect(st.effect, len(self.tree_ids)) if self.tree_ids else None
-            self._tv_fx = (
-                make_effect(st.effect, len(self.tv_ids))
-                if self.tv_ids and st.tv_mode == "same_effect"
-                else None
+            self._tree_fx = (
+                make_effect(st.effect, len(self.tree_ids)) if self.tree_ids and not direct else None
             )
+            same = st.tv_mode == "same_effect" and not direct
+            self._tv_fx = make_effect(st.effect, len(self.tv_ids)) if self.tv_ids and same else None
         speed = st.speed / 100
         k = st.brightness / 255
         cmds: list[LightColorCommand] = []
@@ -184,9 +214,12 @@ class App:
             if st.tv_mode == "same_effect" and self._tv_fx:
                 tv_cols = self._tv_fx.render(dt, speed)
             else:
-                if st.tv_mode == "match_tree" and tree_cols:
-                    n = len(tree_cols)
-                    target = tuple(sum(c[j] for c in tree_cols) / n for j in range(3))
+                src = tree_cols
+                if direct and self.direct is not None:
+                    src = [self.direct.avg]  # colour of the Festavia palette
+                if st.tv_mode in ("match_tree", "same_effect") and src:
+                    n = len(src)
+                    target = tuple(sum(c[j] for c in src) / n for j in range(3))
                     self._tv_avg = mix(self._tv_avg, target, 1 - math.exp(-dt * 2.5))
                     base = scale(self._tv_avg, 0.7)
                 elif st.tv_mode == "warm_glow":
@@ -217,11 +250,18 @@ class App:
 
     async def tick(self, now: float, dt: float) -> None:
         st = self.state
-        want = st.on and st.configured
-        if not want:
+        if st.has_bridge and not self.areas:
+            await self.refresh_channels()
+        self.tree_ids, self.tv_ids, area = self.layout()
+        if not (st.on and st.has_bridge and area and (self.tree_ids or self.tv_ids)):
             if self.session is not None and self.session.is_streaming:
                 await self.session.stop()
-            self.status = "idle" if st.configured else "not configured"
+            if not st.has_bridge:
+                self.status = "not configured"
+            elif st.on and is_direct(st.effect) and not st.tv_area_id:
+                self.status = "direct effect running (no TV area set)"
+            else:
+                self.status = "idle"
             return
         if now < self._retry_at:
             return
@@ -229,14 +269,10 @@ class App:
             self.session = self.session_factory(
                 st.bridge_ip, st.app_key, st.client_key, idle_timeout=0
             )
-        if not self.channels:
-            await self.refresh_channels()
-            if not self.channels:
-                raise RuntimeError("entertainment area has no channels (re-select it)")
-        if not self.session.is_streaming:
-            await self.session.start(st.area_id)
+        if not self.session.is_streaming or self.session.active_area != area:
+            await self.session.start(area)
             self._next_check = now + STATUS_CHECK_S
-            LOGGER.info("Streaming to area %s (%d tree / %d tv channels)", st.area_id,
+            LOGGER.info("Streaming to area %s (%d tree / %d tv channels)", area,
                         len(self.tree_ids), len(self.tv_ids))
         if now >= self._next_check:
             self._next_check = now + STATUS_CHECK_S
@@ -246,13 +282,27 @@ class App:
         self.session.send(self.build_frame(dt))
         self.status = "streaming"
 
+    async def direct_loop(self) -> None:
+        while True:
+            await asyncio.sleep(0.25)
+            st = self.state
+            engine = self.get_direct()
+            if engine is None or not st.direct_light_id:
+                continue
+            run = st.on and is_direct(st.effect)
+            try:
+                await engine.tick(time.monotonic(), st, run)
+            except Exception as err:  # noqa: BLE001
+                LOGGER.warning("Direct control error: %s", err)
+                engine.error = str(err)
+
     # ---------- MQTT ----------
     def light_payload(self) -> str:
         st = self.state
         return json.dumps({
             "state": "ON" if st.on else "OFF",
             "brightness": st.brightness,
-            "effect": EFFECTS[st.effect][0],
+            "effect": ALL_EFFECTS[st.effect],
             "color_mode": "brightness",
         })
 
@@ -276,7 +326,7 @@ class App:
                 **common, "name": None, "unique_id": f"{BASE}_light", "schema": "json",
                 "command_topic": LIGHT_SET, "state_topic": LIGHT_STATE,
                 "brightness": True, "supported_color_modes": ["brightness"],
-                "effect": True, "effect_list": [v[0] for v in EFFECTS.values()],
+                "effect": True, "effect_list": list(ALL_EFFECTS.values()),
             },
             f"homeassistant/number/{BASE}/speed/config": {
                 **common, "name": "Effect speed", "unique_id": f"{BASE}_speed",
@@ -293,7 +343,7 @@ class App:
             await c.publish(topic, json.dumps(payload), retain=True)
 
     async def handle_mqtt(self, topic: str, payload: str) -> None:
-        by_label = {v[0]: k for k, v in EFFECTS.items()}
+        by_label = {v: k for k, v in ALL_EFFECTS.items()}
         tv_by_label = {v: k for k, v in TV_MODES.items()}
         patch: dict = {}
         if topic == LIGHT_SET:
@@ -359,6 +409,7 @@ class App:
             web.post("/api/discover", self.h_discover),
             web.post("/api/pair", self.h_pair),
             web.get("/api/areas", self.h_areas),
+            web.get("/api/direct_lights", self.h_direct_lights),
             web.post("/api/config", self.h_config),
             web.post("/api/control", self.h_control),
         ])
@@ -373,7 +424,10 @@ class App:
         st["paired"] = bool(st.pop("app_key") and st.pop("client_key"))
         return web.json_response({
             "state": st, "status": self.status,
-            "effects": {k: v[0] for k, v in EFFECTS.items()}, "tv_modes": TV_MODES,
+            "effects": [{"id": k, "label": v, "engine": "direct" if is_direct(k) else "zones"}
+                        for k, v in ALL_EFFECTS.items()],
+            "tv_modes": TV_MODES,
+            "direct_error": self.direct.error if self.direct else "",
             "lights": sorted({c.name for c in self.channels}),
         })
 
@@ -415,6 +469,15 @@ class App:
             for a in areas
         ])
 
+    async def h_direct_lights(self, request):
+        engine = self.get_direct()
+        if engine is None:
+            return web.json_response({"error": "Not paired"}, status=400)
+        try:
+            return web.json_response(await engine.lights())
+        except Exception as err:  # noqa: BLE001
+            return web.json_response({"error": str(err)}, status=500)
+
     async def h_config(self, request):
         await self.configure(await request.json())
         return web.json_response({"ok": True})
@@ -432,4 +495,4 @@ class App:
             await self.refresh_channels()
         except Exception as err:  # noqa: BLE001
             LOGGER.warning("Could not load entertainment area yet: %s", err)
-        await asyncio.gather(self.render_loop(), self.mqtt_loop())
+        await asyncio.gather(self.render_loop(), self.direct_loop(), self.mqtt_loop())

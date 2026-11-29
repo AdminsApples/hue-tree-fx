@@ -26,6 +26,15 @@
  <div class="msg" id="pairmsg">Press the round link button on the bridge, then click Pair (30 s window).</div>
 </section>
 
+<section><h2>Direct control (Festavia)</h2>
+ <div class="msg" style="margin:0 0 8px">Direct effects talk to the Festavia through the bridge (slow palette changes). The TV is streamed from a separate TV-only Entertainment area.</div>
+ <div class="row"><select id="dlight"></select><button id="loaddl">Load lights</button></div>
+ <label>TV-only Entertainment area (used with direct effects)</label>
+ <div class="row"><select id="tvarea"></select></div>
+ <div class="row" style="margin-top:10px"><button id="savedirect" class="primary">Save direct settings</button></div>
+ <div class="msg" id="dmsg"></div>
+</section>
+
 <section><h2>Entertainment area</h2>
  <div class="row"><select id="area"></select><button id="loadareas">Load areas</button></div>
  <div id="lights"></div>
@@ -39,10 +48,15 @@ const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/js
 let S=null, areas=[];
 async function load(){
  const d=await (await fetch('api/state')).json(); S=d.state;
- $('status').textContent='· '+d.status;
+ $('status').textContent='· '+d.status+(d.direct_error?' · direct: '+d.direct_error:'');
  $('power').textContent=S.on?'Turn off':'Turn on';
- if(!$('effect').options.length){
-  for(const [k,v] of Object.entries(d.effects)) $('effect').add(new Option(v,k));
+ if(!$('effect').querySelector('option')){
+  const groups={zones:'Zones (Entertainment stream)',direct:'Direct to Festavia (bridge)'};
+  for(const [g,label] of Object.entries(groups)){
+   const og=document.createElement('optgroup'); og.label=label;
+   for(const e of d.effects.filter(x=>x.engine===g)) og.appendChild(new Option(e.label,e.id));
+   $('effect').appendChild(og);
+  }
   for(const [k,v] of Object.entries(d.tv_modes)) $('tv_mode').add(new Option(v,k));
   $('ip').value=S.bridge_ip; $('rev').checked=S.reverse_tree;
  }
@@ -80,6 +94,17 @@ $('loadareas').onclick=async()=>{ const r=await (await fetch('api/areas')).json(
 function pick(){ const a=areas.find(x=>x.id===$('area').value); if(!a)return;
  $('lights').dataset.built=''; buildLights([...new Set(a.channels.map(c=>c.name))]);}
 $('area').onchange=pick;
+$('loaddl').onclick=async()=>{
+ const [l,a]=await Promise.all([fetch('api/direct_lights').then(r=>r.json()),fetch('api/areas').then(r=>r.json())]);
+ if(l.error){$('dmsg').textContent=l.error;return}
+ $('dlight').innerHTML=''; for(const x of l) $('dlight').add(new Option(x.name,x.id));
+ if(S.direct_light_id) $('dlight').value=S.direct_light_id;
+ $('tvarea').innerHTML=''; $('tvarea').add(new Option('(none: TV not driven)',''));
+ if(!a.error) for(const x of a) $('tvarea').add(new Option(x.name+' ('+x.channels.length+' ch)',x.id));
+ $('tvarea').value=S.tv_area_id||''; $('dmsg').textContent=l.length?'':'No gradient lights found.'};
+$('savedirect').onclick=async()=>{
+ await post('api/config',{direct_light_id:$('dlight').value||S.direct_light_id,tv_area_id:$('tvarea').value});
+ $('dmsg').textContent='Saved.'; load()};
 $('save').onclick=async()=>{ const assign={}; document.querySelectorAll('#lights select').forEach(s=>assign[s.dataset.name]=s.value);
  await post('api/config',{area_id:$('area').value||S.area_id,assign,reverse_tree:$('rev').checked});
  $('areamsg').textContent='Saved.'; load()};
